@@ -26,11 +26,110 @@ const demoIps = [
   '104.18.3.4:2053#US-Edge'
 ].join('\n');
 
+const preferredListUrl =
+  'https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dianxin.txt';
+
+const preferredIpsInput = document.getElementById('preferredIps');
+const expandUrlBtn = document.getElementById('expandUrlBtn');
+const fillUrlBtn = document.getElementById('fillUrlBtn');
+const urlExpandStatus = document.getElementById('urlExpandStatus');
+
+function isHttpUrl(value) {
+  try {
+    const parsed = new URL(String(value).trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function normalizeListUrl(value) {
+  const raw = String(value || '').trim();
+  try {
+    const parsed = new URL(raw);
+    if (parsed.hostname === 'github.com' && parsed.pathname.includes('/blob/')) {
+      parsed.hostname = 'raw.githubusercontent.com';
+      parsed.pathname = parsed.pathname.replace('/blob/', '/');
+      return parsed.toString();
+    }
+  } catch {}
+  return raw;
+}
+
+function cleanAddressLines(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[#;]/.test(line) && !/^\/\//.test(line));
+}
+
+function dedupeEndpoints(lines) {
+  const seen = new Set();
+  const result = [];
+  for (const line of lines) {
+    const [raw] = String(line).split('#');
+    const value = (raw || '').trim();
+    const match = value.match(/^(.*?)(?::(\d+))?$/);
+    const key = `${match?.[1] || value}:${match?.[2] || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(line);
+  }
+  return result;
+}
+
 fillDemoBtn.addEventListener('click', () => {
   document.getElementById('nodeLinks').value = demoVmess;
-  document.getElementById('preferredIps').value = demoIps;
+  preferredIpsInput.value = demoIps;
   document.getElementById('namePrefix').value = 'CF';
   document.getElementById('keepOriginalHost').checked = true;
+  urlExpandStatus.textContent = '';
+});
+
+fillUrlBtn.addEventListener('click', () => {
+  document.getElementById('nodeLinks').value = demoVmess;
+  preferredIpsInput.value = preferredListUrl;
+  document.getElementById('namePrefix').value = 'CF';
+  document.getElementById('keepOriginalHost').checked = true;
+  urlExpandStatus.textContent = `已填入列表链接：${preferredListUrl}`;
+});
+
+expandUrlBtn.addEventListener('click', async () => {
+  const lines = preferredIpsInput.value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const urls = lines.filter(isHttpUrl);
+
+  if (!urls.length) {
+    urlExpandStatus.textContent = '没有检测到 http(s) 列表链接。';
+    return;
+  }
+
+  expandUrlBtn.disabled = true;
+  expandUrlBtn.textContent = '展开中...';
+  urlExpandStatus.textContent = '';
+
+  try {
+    const fetched = [];
+    for (const url of urls) {
+      const response = await fetch(normalizeListUrl(url));
+      if (!response.ok) throw new Error(`${url} 拉取失败：HTTP ${response.status}`);
+      fetched.push(...cleanAddressLines(await response.text()));
+    }
+
+    const manual = lines.filter(
+      (line) => !isHttpUrl(line) && !/^[#;]/.test(line) && !/^\/\//.test(line),
+    );
+    const merged = dedupeEndpoints([...manual, ...fetched]);
+    preferredIpsInput.value = merged.join('\n');
+    urlExpandStatus.textContent = `已展开 ${fetched.length} 行，合并去重后共 ${merged.length} 个优选地址。`;
+  } catch (error) {
+    urlExpandStatus.textContent = error.message || '展开失败';
+  } finally {
+    expandUrlBtn.disabled = false;
+    expandUrlBtn.textContent = '展开列表 URL';
+  }
 });
 
 form.addEventListener('submit', async (event) => {

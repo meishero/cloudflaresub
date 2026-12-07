@@ -46,7 +46,7 @@
           </div>
 
           <div>
-            <label for="preferredIps">2. 粘贴优选 IP / 优选域名</label>
+            <label for="preferredIps">2. 粘贴优选 IP / 优选域名（也可直接粘贴列表 URL）</label>
             <textarea
               id="preferredIps"
               name="preferredIps"
@@ -54,12 +54,21 @@
               placeholder="示例：
 104.16.1.2#HK-01
 104.17.2.3:2053#HK-02
-cf.example.com:443#US-Edge"
+cf.example.com:443#US-Edge
+
+也可以只填一行列表 URL：
+https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dianxin.txt"
               required
             ></textarea>
             <p class="hint">
               支持 <code>IP</code>、<code>IP:端口</code>、<code>域名</code>、<code>域名:端口</code>，<code>#</code> 后面可写备注。
+              填 <code>http(s)</code> 列表链接时，服务端会自动拉取并展开；<code>#</code> 开头的整行注释会忽略。
             </p>
+            <p id="urlExpandStatus" class="hint"></p>
+            <div class="actions">
+              <button id="expandUrlBtn" type="button" class="secondary small">展开列表 URL</button>
+              <button id="fillUrlBtn" type="button" class="secondary small">填入优选列表链接</button>
+            </div>
           </div>
 
           <div class="grid two-col compact">
@@ -82,7 +91,8 @@ cf.example.com:443#US-Edge"
         <aside class="card stack-md tips">
           <h2>说明</h2>
           <ul>
-            <li>不会帮你找优选 IP，只负责把你现成的优选 IP 替换进节点。</li>
+            <li>不会帮你找优选 IP；你现成的 IP 可以直接粘贴，也可以给一个列表 URL，由本工具展开后替换进节点。</li>
+            <li>列表默认缓存 5 分钟；想立刻刷新，在订阅链接后加 <code>&amp;refresh=1</code>。</li>
             <li>生成的链接是“同一份节点内容”的不同导出格式，分别给不同客户端使用。</li>
             <li>推荐勾选“保留原 Host / SNI”，这样更适合 Cloudflare CDN 场景。</li>
             <li>订阅链接里的节点信息会通过服务端密钥加密，请不要把链接公开分享。</li>

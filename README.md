@@ -18,6 +18,7 @@
 - 支持 `vmess`、`vless`、`trojan` 节点解析
 - 支持 Base64 订阅文本自动展开
 - 支持 `host[:port][#remark]` 格式的优选地址
+- 支持在优选地址栏直接填 `http(s)` 列表 URL（含 GitHub raw/blob 链接），自动拉取展开并跳过 `#` 注释行、按 `IP:端口` 去重
 - 结果写入 Workers KV，生成 `/sub/:id` 短链
 - 相同输入自动去重（7 天 TTL）
 - 支持 `SUB_ACCESS_TOKEN` 访问令牌保护
@@ -127,7 +128,7 @@ cloudflaresub/
 
 字段说明：
 - `nodeLinks`: 多行节点链接
-- `preferredIps`: 多行优选地址，格式 `host[:port][#remark]`
+- `preferredIps`: 多行优选地址，格式 `host[:port][#remark]`；也可以直接填一行 `http(s)` 列表 URL，服务端会拉取并展开（自动忽略 `#` 开头的整行注释，并按 `IP:端口` 去重）
 - `namePrefix`: 节点名附加前缀
 - `keepOriginalHost`: 是否保留原始 Host/SNI（默认 `true`）
 
@@ -172,7 +173,10 @@ curl "https://<worker>/sub/<id>?target=clash&token=<SUB_ACCESS_TOKEN>"
 
 - `src/worker.js` 当前是 KV 短链方案，不依赖 `SUB_LINK_SECRET`
 - 每条订阅记录默认保存 7 天（TTL）
-- Surge 导出当前仅包含 `vmess` / `trojan`
+- Surge 导出当前仅包含 `vmess` / `trojan`；`vless` 节点在 Surge 订阅里会显示为空，属正常现象
+- 读取旧短链时会自动识别“URL 被当成 server”的历史记录并按需重新展开；列表内容在 Worker 实例内缓存 5 分钟
+- 想立刻拿到最新列表，在订阅链接后面加 `&refresh=1`，例如 `.../sub/<id>?token=xxx&refresh=1`，会绕过缓存重新拉取（仅对旧短链自动修复有效）
+- 列表 URL 只发起 `http(s)` 请求，10 秒超时、最大 2MB
 
 ## License
 

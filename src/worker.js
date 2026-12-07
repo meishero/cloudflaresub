@@ -42,22 +42,166 @@ function escapeYaml(str = '') {
     .replace(/\n/g, ' ');
 }
 
-function parsePreferredEndpoints(input) {
-  return String(input || '')
+const MAX_LIST_BYTES = 2 * 1024 * 1024;
+const LIST_FETCH_TIMEOUT_MS = 10000;
+const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
+const addressListCache = new Map();
+
+function isHttpUrl(value) {
+  try {
+    const parsed = new URL(String(value).trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+// GitHub blob 链接转成 raw 直链，其他链接原样返回
+function normalizeListUrl(value) {
+  const raw = String(value || '').trim();
+  try {
+    const parsed = new URL(raw);
+    if (parsed.hostname === 'github.com' && parsed.pathname.includes('/blob/')) {
+      parsed.hostname = 'raw.githubusercontent.com';
+      parsed.pathname = parsed.pathname.replace('/blob/', '/');
+      return parsed.toString();
+    }
+  } catch {}
+  return raw;
+}
+
+function cleanAddressLines(text) {
+  return String(text || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [raw, remark = ''] = line.split('#');
-      const value = raw.trim();
-      const hashRemark = remark.trim();
-      const match = value.match(/^(.*?)(?::(\d+))?$/);
-      return {
-        server: match?.[1] || value,
-        port: match?.[2] ? Number(match[2]) : undefined,
-        remark: hashRemark,
-      };
+    .filter((line) => line && !/^[#;]/.test(line) && !/^\/\//.test(line));
+}
+
+async function fetchAddressList(rawUrl, forceRefresh = false) {
+  const url = normalizeListUrl(rawUrl);
+  if (!forceRefresh) {
+    const cached = addressListCache.get(url);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.lines;
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LIST_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      redirect: 'follow',
     });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const body = await response.text();
+    if (body.length > MAX_LIST_BYTES) throw new Error('列表内容超过 2MB，已拒绝展开');
+    const lines = cleanAddressLines(body);
+    if (!lines.length) throw new Error('列表中没有可用地址');
+    addressListCache.set(url, { lines, expiresAt: Date.now() + LIST_CACHE_TTL_MS });
+    return lines;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseEndpointLine(line) {
+  const [raw, remark = ''] = String(line).split('#');
+  const value = raw.trim();
+  if (!value) return null;
+  const match = value.match(/^(.*?)(?::(\d+))?$/);
+  const server = match?.[1] || value;
+  if (!server) return null;
+  return {
+    server,
+    port: match?.[2] ? Number(match[2]) : undefined,
+    remark: remark.trim(),
+  };
+}
+
+async function parsePreferredEndpoints(input, options = {}) {
+  const lines = String(input || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const expandedLines = [];
+  const warnings = [];
+
+  for (const line of lines) {
+    // 整行注释跳过（注意：# 后面跟备注是合法地址，只有 # 在行首才是注释）
+    if (/^[#;]/.test(line) || /^\/\//.test(line)) continue;
+
+    if (isHttpUrl(line)) {
+      try {
+        expandedLines.push(...(await fetchAddressList(line, options.forceRefresh)));
+      } catch (error) {
+        warnings.push(`列表拉取失败 ${line}：${error.message}`);
+      }
+      continue;
+    }
+
+    expandedLines.push(line);
+  }
+
+  const endpoints = [];
+  const seen = new Set();
+  for (const line of expandedLines) {
+    const endpoint = parseEndpointLine(line);
+    if (!endpoint) continue;
+    // 同一 IP:端口 只保留第一条，避免列表重复导致节点数翻倍
+    const key = `${endpoint.server}:${endpoint.port || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    endpoints.push(endpoint);
+  }
+
+  return { endpoints, warnings };
+}
+
+// 兼容改动前生成的旧短链：那时 URL 被当成了一个普通 server 写进 KV
+function recoverBaseNodes(nodes) {
+  const seen = new Set();
+  const result = [];
+
+  for (const node of nodes) {
+    const isLegacy = isHttpUrl(node.server);
+    const clone = { ...node };
+    if (isLegacy) {
+      // 原来的 server 被 URL 覆盖了，只能从保留下来的 Host/SNI 还原
+      clone.server = String(node.host || node.sni || node.server || '').trim();
+      // 去掉旧节点名末尾的 " | 1" 之类序号
+      clone.name = String(node.name || '').replace(/\s*\|\s*\d+$/, '');
+    }
+    if (!clone.server) continue;
+
+    const key = `${clone.type}:${clone.uuid || clone.password || ''}:${clone.server}:${clone.port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clone);
+  }
+
+  return result;
+}
+
+async function repairLegacyRecord(record, options = {}) {
+  const nodes = Array.isArray(record?.nodes) ? record.nodes : [];
+  const legacyNode = nodes.find((node) => isHttpUrl(node.server));
+  if (!legacyNode) return record;
+
+  try {
+    const { endpoints } = await parsePreferredEndpoints(legacyNode.server, options);
+    if (!endpoints.length) return record;
+    const baseNodes = recoverBaseNodes(nodes);
+    if (!baseNodes.length) return record;
+    return {
+      ...record,
+      nodes: buildNodes(baseNodes, endpoints, record.options || {}),
+    };
+  } catch {
+    // 拉取失败时保持原样，至少旧订阅还能用原来的单节点
+    return record;
+  }
 }
 
 function parseVmess(link) {
@@ -442,7 +586,8 @@ async function handleGenerate(request, env, url) {
   }
 
   const baseNodes = parseRawLinks(body.nodeLinks || '');
-  const preferredEndpoints = parsePreferredEndpoints(body.preferredIps || '');
+  const { endpoints: preferredEndpoints, warnings: preferredWarnings } =
+    await parsePreferredEndpoints(body.preferredIps || '');
 
   if (!baseNodes.length) return json({ ok: false, error: '没有识别到可用节点' }, 400);
   if (!preferredEndpoints.length) return json({ ok: false, error: '没有识别到可用优选地址' }, 400);
@@ -512,7 +657,12 @@ async function handleGenerate(request, env, url) {
       host: node.host || '',
       sni: node.sni || '',
     })),
-    warnings: accessToken ? [] : ['未检测到 SUB_ACCESS_TOKEN，订阅链接将没有第二层访问保护。'],
+    warnings: [
+      ...preferredWarnings,
+      ...(accessToken
+        ? []
+        : ['未检测到 SUB_ACCESS_TOKEN，订阅链接将没有第二层访问保护。']),
+    ],
   });
 }
 
@@ -537,7 +687,11 @@ async function handleSub(url, env) {
   if (!raw) return text('not found', 404);
 
   const record = JSON.parse(raw);
-  const nodes = record.nodes || [];
+  // 加 &refresh=1 可绕过 5 分钟列表缓存，强制拉取最新列表
+  const forceRefresh = url.searchParams.get('refresh') === '1';
+  // 旧短链里可能存着“URL 被当成 server”的记录，读取时按需修复
+  const repaired = await repairLegacyRecord(record, { forceRefresh });
+  const nodes = repaired.nodes || [];
   const target = (url.searchParams.get('target') || 'raw').toLowerCase();
 
   if (target === 'clash') {
