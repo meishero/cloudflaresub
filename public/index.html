@@ -8,8 +8,8 @@
       name="description"
       content="将自建 vmess/vless/trojan 节点批量替换为优选 IP，并导出 Clash、V2rayN、Shadowrocket、Surge 可用订阅链接。"
     />
-    <link rel="icon" href="/icons/auto.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="icon" href="icons/auto.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <main class="container">
@@ -18,7 +18,7 @@
           <p class="eyebrow">InfiCheesy &amp; YouTube &amp; GitHub</p>
 
           <h1 class="hero-title">
-            <img src="/icons/auto.svg" alt="logo" class="hero-logo" />
+            <img src="icons/auto.svg" alt="logo" class="hero-logo" />
             <span>优选IP订阅生成器</span>
           </h1>
           <p class="lead">
@@ -71,9 +71,17 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
             </div>
           </div>
 
+          <div>
+            <label>3. 访问方式</label>
+            <p class="hint">
+              面板地址固定为 <code>/admin</code>，进入时输入 Worker 变量 <code>PASSWORD</code> 的值即可；
+              登录状态保持 7 天，点右下角可退出。除 <code>/admin</code> 与订阅链接外，其它路径都会显示 nginx 欢迎页。
+            </p>
+          </div>
+
           <div class="grid two-col compact">
             <div>
-              <label for="namePrefix">3. 备注前缀（可选）</label>
+              <label for="namePrefix">4. 备注前缀（可选）</label>
               <input id="namePrefix" name="namePrefix" type="text" placeholder="例如 CF" />
             </div>
             <div class="checkbox-wrap">
@@ -83,19 +91,22 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
           </div>
 
           <div class="actions">
-            <button id="submitBtn" type="submit">生成订阅</button>
+            <button id="submitBtn" type="submit">保存并生成</button>
             <button id="fillDemoBtn" type="button" class="secondary">填入演示数据</button>
           </div>
+          <p class="hint">
+            订阅链接固定为 <code>/sub/default</code>，保存后不会变化；客户端刷新订阅时按最新配置和列表实时生成。
+          </p>
         </form>
 
         <aside class="card stack-md tips">
           <h2>说明</h2>
           <ul>
             <li>不会帮你找优选 IP；你现成的 IP 可以直接粘贴，也可以给一个列表 URL，由本工具展开后替换进节点。</li>
-            <li>列表默认缓存 5 分钟；想立刻刷新，在订阅链接后加 <code>&amp;refresh=1</code>。</li>
-            <li>生成的链接是“同一份节点内容”的不同导出格式，分别给不同客户端使用。</li>
+            <li>订阅链接固定不变；每次客户端拉取都会按已保存的配置重新展开，列表更新后自动生效。</li>
+            <li>想跳过 5 分钟列表缓存、立刻拉取最新列表，在订阅链接后加 <code>&amp;refresh=1</code>。</li>
             <li>推荐勾选“保留原 Host / SNI”，这样更适合 Cloudflare CDN 场景。</li>
-            <li>订阅链接里的节点信息会通过服务端密钥加密，请不要把链接公开分享。</li>
+            <li>保存配置需要访问令牌；令牌只存在你自己的浏览器里。</li>
           </ul>
 
           <div class="client-box">
@@ -122,7 +133,7 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
         <div id="warningBox" class="warning hidden"></div>
 
         <div id="emptyState" class="empty-state">
-          还没有生成订阅。请先填写节点链接和优选 IP，然后点击“生成订阅”。
+          还没有保存配置。请填写访问令牌、节点链接和优选 IP，然后点击“保存并生成”。
         </div>
 
         <div id="statsGrid" class="stats-grid">
@@ -145,7 +156,7 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
             <div class="sub-card-head">
               <div class="client-meta">
                 <div class="client-icon">
-                  <img src="/icons/auto.svg" alt="自动识别" />
+                  <img src="icons/auto.svg" alt="自动识别" />
                 </div>
                 <div>
                   <h3>自动识别</h3>
@@ -164,7 +175,7 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
             <div class="sub-card-head">
               <div class="client-meta">
                 <div class="client-icon">
-                  <img src="/icons/v2rayn.svg" alt="V2rayN" />
+                  <img src="icons/v2rayn.svg" alt="V2rayN" />
                 </div>
                 <div>
                   <h3>V2rayN</h3>
@@ -183,7 +194,7 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
             <div class="sub-card-head">
               <div class="client-meta">
                 <div class="client-icon">
-                  <img src="/icons/clash.svg">
+                  <img src="icons/clash.svg">
                 </div>
                 <div>
                   <h3>Clash</h3>
@@ -202,7 +213,7 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
             <div class="sub-card-head">
               <div class="client-meta">
                 <div class="client-icon">
-                  <img src="/icons/shadowrocket.svg" alt="Shadowrocket" />
+                  <img src="icons/shadowrocket.svg" alt="Shadowrocket" />
                 </div>
                 <div>
                   <h3>Shadowrocket</h3>
@@ -221,7 +232,7 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
             <div class="sub-card-head">
               <div class="client-meta">
                 <div class="client-icon">
-                  <img src="/icons/surge.svg" alt="Surge" />
+                  <img src="icons/surge.svg" alt="Surge" />
                 </div>
                 <div>
                   <h3>Surge</h3>
@@ -276,6 +287,6 @@ https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dia
       </div>
     </div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script> 
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="app.js"></script>
   </body>
 </html>

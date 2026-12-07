@@ -19,9 +19,13 @@
 - 支持 Base64 订阅文本自动展开
 - 支持 `host[:port][#remark]` 格式的优选地址
 - 支持在优选地址栏直接填 `http(s)` 列表 URL（含 GitHub raw/blob 链接），自动拉取展开并跳过 `#` 注释行、按 `IP:端口` 去重
-- 结果写入 Workers KV，生成 `/sub/:id` 短链
-- 相同输入自动去重（7 天 TTL）
-- 支持 `SUB_ACCESS_TOKEN` 访问令牌保护
+- 配置保存在 Workers KV，订阅链接固定为 `/sub/default`，反复保存也不会变化
+- 每次读取订阅都按保存的配置实时展开列表，列表更新后自动生效（5 分钟缓存，`&refresh=1` 可强制刷新）
+- 面板打开时自动回显上次保存的配置
+- 后台入口只有 `/admin`：打开后弹出密码框，输入 Worker 变量 `PASSWORD` 的值即可进入面板（登录状态保持 7 天，可主动退出）
+- 密码错误返回 401 并提示重试；除 `/admin` 与订阅链接以外的任意路径，统一返回 nginx 默认欢迎页作为伪装
+- 订阅链接用 `?token=<SUB_ACCESS_TOKEN>` 鉴权，客户端不需要登录；兼容旧的 `/<PASSWORD>/sub/default` 地址
+- 兼容历史 `/sub/:id?token=` 随机短链
 - 支持导出：Raw（Base64）/ Clash（YAML）/ Surge（文本）
 
 ## 项目结构
@@ -82,27 +86,32 @@ cloudflaresub/
 - Namespace 选择上一步创建的 KV
 - 保存并重新部署
 
-### 6) 配置访问令牌 Secret
+### 6) 配置登录密码与订阅 token
 
-- 在 Worker 项目中进入 `Settings` -> `Variables`
-- 在 `Secrets` 区域添加：
+- 在 Worker 项目中进入 `Settings` -> `Variables and Secrets`
+- 添加：
+  - Key: `PASSWORD`
+  - Value: 你的面板登录密码（建议直接用浏览器随机生成的强密码，或 8 位以上字母数字）
+- 建议同时添加：
   - Key: `SUB_ACCESS_TOKEN`
-  - Value: 你自定义的一串令牌
+  - Value: 一长串随机字符串（订阅链接里的 `token` 就是它）
 - 保存后重新部署
 
 说明：
-- 设置后，请求 `/sub/:id` 必须带 `?token=...`
-- 不设置也可运行，但订阅链接没有二次访问保护
+- 只有 `https://<域名>/admin` 会弹出登录框，登录成功才进入面板
+- 登录态是 `PASSWORD` 参与签名的 Cookie，改 `PASSWORD` 会让所有已登录设备立即失效
+- 访问 `/` 或其他任意路径都返回 nginx 默认欢迎页，不暴露服务存在
+- 订阅链接是 `https://<域名>/sub/default?token=<SUB_ACCESS_TOKEN>&target=...`，客户端直接填这条即可
+- 没配 `SUB_ACCESS_TOKEN` 时，会用 `PASSWORD` 派生一个 token，链接同样可用
 
 ### 7) 验证线上服务
 
-- 打开 Worker 域名（如 `https://<name>.<subdomain>.workers.dev`）
-- 访问首页 `/`，应看到前端表单
-- 在页面输入节点和优选地址，点击生成
-- 拿到 `/sub/:id` 后测试：
-  - `?target=raw&token=...`
-  - `?target=clash&token=...`
-  - `?target=surge&token=...`
+- 打开 `https://<域名>/admin`，输入 `PASSWORD` 后应看到前端表单
+- 在页面输入节点和优选地址，点击“保存并生成”
+- 固定链接格式：
+  - `https://<域名>/sub/default?token=<TOKEN>&target=raw`
+  - `https://<域名>/sub/default?token=<TOKEN>&target=clash`
+  - `https://<域名>/sub/default?token=<TOKEN>&target=surge`
 
 ### 8) 后续更新代码
 
@@ -111,9 +120,11 @@ cloudflaresub/
 
 ## API 说明
 
-### `POST /api/generate`
+所有接口都在 `/admin` 下，需要携带登录后的 Cookie（浏览器会自动带），未登录返回 401。
 
-输入原始节点与优选地址，返回短链订阅。
+### `POST /admin/api/generate`
+
+保存配置，返回固定订阅链接。
 
 请求体示例：
 
@@ -137,17 +148,25 @@ cloudflaresub/
 ```json
 {
   "ok": true,
-  "shortId": "AbC123xYz9",
+  "fixed": true,
   "urls": {
-    "auto": "https://<worker>/sub/AbC123xYz9?token=...",
-    "raw": "https://<worker>/sub/AbC123xYz9?target=raw&token=...",
-    "clash": "https://<worker>/sub/AbC123xYz9?target=clash&token=...",
-    "surge": "https://<worker>/sub/AbC123xYz9?target=surge&token=..."
+    "auto": "https://<worker>/sub/default?token=...",
+    "raw": "https://<worker>/sub/default?token=...&target=raw",
+    "clash": "https://<worker>/sub/default?token=...&target=clash",
+    "surge": "https://<worker>/sub/default?token=...&target=surge"
   }
 }
 ```
 
+### `GET /admin/api/config`
+
+回显已保存的配置，用于面板刷新后恢复输入内容。
+
 ### `GET /sub/:id`
+
+需要 `?token=<SUB_ACCESS_TOKEN>`，或带上有效的登录 Cookie；两者都没有时返回 nginx 伪装页。
+
+`id` 为 `default` 时，按保存的配置**实时生成**；`id` 为历史随机短链时，读取旧的快照记录。
 
 按 `target` 返回订阅内容：
 - `target=raw`（默认）
@@ -157,12 +176,12 @@ cloudflaresub/
 示例：
 
 ```bash
-curl "https://<worker>/sub/<id>?target=clash&token=<SUB_ACCESS_TOKEN>"
+curl "https://<worker>/sub/default?target=clash&token=<SUB_ACCESS_TOKEN>"
 ```
 
 ## 前端页面
 
-根路径 `/` 提供网页表单（来自 `public/`）：
+`/admin`（登录后）提供网页表单（来自 `public/`）：
 - 粘贴节点链接
 - 粘贴优选 IP / 域名
 - 生成并展示各客户端订阅链接
@@ -171,11 +190,14 @@ curl "https://<worker>/sub/<id>?target=clash&token=<SUB_ACCESS_TOKEN>"
 
 ## 注意事项
 
-- `src/worker.js` 当前是 KV 短链方案，不依赖 `SUB_LINK_SECRET`
-- 每条订阅记录默认保存 7 天（TTL）
+- `src/worker.js` 当前是 KV 配置方案：KV 只存原始输入，订阅内容在每次请求时实时生成
+- 配置永久保存（无 TTL），订阅链接固定为 `/sub/default`
 - Surge 导出当前仅包含 `vmess` / `trojan`；`vless` 节点在 Surge 订阅里会显示为空，属正常现象
-- 读取旧短链时会自动识别“URL 被当成 server”的历史记录并按需重新展开；列表内容在 Worker 实例内缓存 5 分钟
-- 想立刻拿到最新列表，在订阅链接后面加 `&refresh=1`，例如 `.../sub/<id>?token=xxx&refresh=1`，会绕过缓存重新拉取（仅对旧短链自动修复有效）
+- 列表内容在 Worker 实例内缓存 5 分钟；想立刻拿到最新列表，在订阅链接后加 `&refresh=1`
+- 历史 `/sub/:id` 随机短链仍可读取（需带 `SUB_ACCESS_TOKEN`）；其中“URL 被当成 server”的旧记录会自动重新展开
+- 面板鉴权在 Worker 内部完成：Cookie 值是 `过期时间 + HMAC-SHA256(PASSWORD)`，不依赖 KV 存会话；改 `PASSWORD` 即让所有登录态失效
+- `wrangler.toml` 的 `run_worker_first` 必须为 `true`，否则 `/admin` 与伪装逻辑会被静态资源兜底绕过
+- 旧地址 `/<PASSWORD>/sub/default` 仍可用（只放行订阅，不放行面板），方便已导入的客户端继续工作
 - 列表 URL 只发起 `http(s)` 请求，10 秒超时、最大 2MB
 
 ## License

@@ -1,9 +1,9 @@
-// Cloudflare Worker: KV short link subscription + access token protection
+// Cloudflare Worker: KV 固定订阅链接 + /admin 面板登录
 // Requires:
 // - KV namespace binding: SUB_STORE
-// - Secret/Variable: SUB_ACCESS_TOKEN
+// - Secret/Variable: PASSWORD（/admin 登录密码，同时作为 Cookie 签名密钥）
 // Optional:
-// - Secret/Variable: SUB_LINK_SECRET (legacy long-token compatibility)
+// - Secret/Variable: SUB_ACCESS_TOKEN（订阅链接 token，未设置则由 PASSWORD 派生）
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -46,6 +46,324 @@ const MAX_LIST_BYTES = 2 * 1024 * 1024;
 const LIST_FETCH_TIMEOUT_MS = 10000;
 const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
 const addressListCache = new Map();
+
+// 固定配置：KV 中保存“原始输入”，订阅链接固定为 /sub/<PROFILE_ID>
+const CONFIG_KEY = 'config:default';
+const PROFILE_ID = 'default';
+
+// ---------------------------------------------------------------------------
+// 访问控制：/admin 输入 PASSWORD 登录（Cookie 签名），其余路径伪装成 nginx
+// ---------------------------------------------------------------------------
+const PANEL_PATH = '/admin';
+const LOGIN_PATH = '/admin/login';
+const LOGOUT_PATH = '/admin/logout';
+const AUTH_COOKIE = 'cf_panel_auth';
+const AUTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getAccessPassword(env) {
+  return String(env.PASSWORD || '').trim();
+}
+
+function safeEqual(a, b) {
+  const x = String(a);
+  const y = String(b);
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i += 1) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+
+async function hmacHex(secret, message) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
+  return Array.from(new Uint8Array(signature))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function readCookie(request, name) {
+  const header = request.headers.get('cookie') || '';
+  for (const part of header.split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) return rest.join('=');
+  }
+  return '';
+}
+
+// 登录凭证 = 过期时间戳 + 用 PASSWORD 签名的 HMAC，无需 KV 存会话
+async function createAuthCookieValue(env) {
+  const password = getAccessPassword(env);
+  const expiresAt = Date.now() + AUTH_TTL_MS;
+  const signature = await hmacHex(password, `panel:${expiresAt}`);
+  return `${expiresAt}.${signature}`;
+}
+
+async function isAuthed(request, env) {
+  const password = getAccessPassword(env);
+  // 没配 PASSWORD 时不保护（仅用于本地调试，部署务必设置）
+  if (!password) return true;
+
+  const raw = readCookie(request, AUTH_COOKIE);
+  if (!raw) return false;
+  const [expiresRaw, signature] = raw.split('.');
+  const expiresAt = Number(expiresRaw);
+  if (!expiresAt || !signature || expiresAt < Date.now()) return false;
+
+  const expected = await hmacHex(password, `panel:${expiresAt}`);
+  return safeEqual(signature, expected);
+}
+
+function authCookieHeader(value, maxAgeSeconds) {
+  return [
+    `${AUTH_COOKIE}=${value}`,
+    'Path=/',
+    'HttpOnly',
+    'Secure',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`,
+  ].join('; ');
+}
+
+// 订阅链接用的 token：优先 SUB_ACCESS_TOKEN，没配就用 PASSWORD 派生一个
+async function getSubToken(env) {
+  const token = String(env.SUB_ACCESS_TOKEN || '').trim();
+  if (token) return token;
+  const password = getAccessPassword(env);
+  if (!password) return '';
+  return (await hmacHex(password, 'sub-token-v1')).slice(0, 32);
+}
+
+function escapeHtml(value = '') {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// 未命中密码路径时返回的伪装页，模仿 nginx 默认欢迎页
+const NGINX_FAKE_PAGE = `<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+<style>
+html { color-scheme: light dark; }
+body { width: 35em; margin: 0 auto;
+font-family: Tahoma, Verdana, Arial, sans-serif; }
+</style>
+</head>
+<body>
+<h1>Welcome to nginx!</h1>
+<p>If you see this page, the nginx web server is successfully installed and
+working. Further configuration is required.</p>
+
+<p>For online documentation and support please refer to
+<a href="http://nginx.org/">nginx.org</a>.<br/>
+Commercial support is available at
+<a href="http://nginx.com/">nginx.com</a>.</p>
+
+<p><em>Thank you for using nginx.</em></p>
+</body>
+</html>
+`;
+
+function nginxFakeResponse() {
+  return new Response(NGINX_FAKE_PAGE, {
+    status: 200,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+// 面板用到的静态资源白名单（路径已去掉 /admin 前缀），其余路径不转发给 ASSETS
+const STATIC_ASSETS = new Set(['/app.js', '/styles.css', '/favicon.ico']);
+
+function isStaticAsset(rest) {
+  return STATIC_ASSETS.has(rest) || rest.startsWith('/icons/');
+}
+
+// 登录页：输入 PASSWORD 才能进入面板
+function renderLoginPage(errorMessage = '') {
+  const errorBlock = errorMessage
+    ? `<p class="error">${escapeHtml(errorMessage)}</p>`
+    : '';
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex, nofollow" />
+<title>Authentication Required</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #f5f6f8;
+    color: #1f2328;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #17191c; color: #e6e8eb; }
+    .card { background: #1f2225; border-color: #2c3034; }
+    input { background: #17191c; border-color: #34393e; color: #e6e8eb; }
+    .hint { color: #8b939c; }
+  }
+  .card {
+    width: 100%;
+    max-width: 340px;
+    margin: 24px;
+    padding: 28px 26px;
+    background: #fff;
+    border: 1px solid #e3e6ea;
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  }
+  h1 { margin: 0 0 6px; font-size: 18px; font-weight: 600; }
+  .hint { margin: 0 0 20px; font-size: 13px; color: #6b7280; }
+  label { display: block; font-size: 12px; margin-bottom: 6px; opacity: 0.75; }
+  input {
+    width: 100%;
+    padding: 10px 12px;
+    font-size: 15px;
+    border: 1px solid #d5d9de;
+    border-radius: 8px;
+    outline: none;
+    background: #fff;
+  }
+  input:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15); }
+  button {
+    width: 100%;
+    margin-top: 16px;
+    padding: 10px 12px;
+    font-size: 15px;
+    font-weight: 500;
+    color: #fff;
+    background: #2563eb;
+    border: 0;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  button:hover { background: #1d4ed8; }
+  .error {
+    margin: 0 0 14px;
+    padding: 9px 12px;
+    font-size: 13px;
+    color: #b42318;
+    background: #fef3f2;
+    border: 1px solid #fecdca;
+    border-radius: 8px;
+  }
+</style>
+</head>
+<body>
+  <form class="card" method="post" action="${LOGIN_PATH}">
+    <h1>Restricted Area</h1>
+    <p class="hint">请输入访问密码以继续</p>
+    ${errorBlock}
+    <label for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" autofocus required />
+    <button type="submit">进入</button>
+  </form>
+</body>
+</html>
+`;
+  return new Response(html, {
+    status: errorMessage ? 401 : 200,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-robots-tag': 'noindex, nofollow',
+    },
+  });
+}
+
+// 面板页面：在 <head> 注入 <base>，让页面里的相对路径都落在 /admin/ 下
+async function renderPanel(request, env) {
+  const assetUrl = new URL('/index.html', request.url);
+  let response;
+  try {
+    response = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: 'GET' }));
+  } catch {
+    return nginxFakeResponse();
+  }
+  if (!response.ok) return nginxFakeResponse();
+
+  const logout = `<style>
+#cfLogout{position:fixed;right:16px;bottom:16px;z-index:9999;padding:8px 14px;font-size:13px;
+border-radius:8px;border:1px solid rgba(127,127,127,.35);background:rgba(127,127,127,.12);
+color:inherit;text-decoration:none;backdrop-filter:blur(6px);}
+#cfLogout:hover{background:rgba(127,127,127,.22);}
+</style>
+<a id="cfLogout" href="${LOGOUT_PATH}">退出登录</a>`;
+
+  const html = (await response.text())
+    .replace(/<head>/i, `<head>\n    <base href="${PANEL_PATH}/" />`)
+    .replace(/<\/body>/i, `${logout}\n</body>`);
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+// 登录处理：校验表单里的密码，成功写 Cookie 并跳回 /admin
+async function handleLogin(request, env) {
+  const password = getAccessPassword(env);
+  if (!password) return new Response(null, { status: 302, headers: { location: `${PANEL_PATH}/` } });
+
+  let submitted = '';
+  try {
+    const form = await request.formData();
+    submitted = String(form.get('password') || '');
+  } catch {
+    submitted = '';
+  }
+
+  if (!safeEqual(submitted, password)) {
+    // 轻微延迟，降低暴力破解效率
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return renderLoginPage('密码错误，请重试。');
+  }
+
+  const cookie = await createAuthCookieValue(env);
+  return new Response(null, {
+    status: 303,
+    headers: {
+      location: `${PANEL_PATH}/`,
+      'set-cookie': authCookieHeader(cookie, Math.floor(AUTH_TTL_MS / 1000)),
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function handleLogout() {
+  return new Response(null, {
+    status: 303,
+    headers: {
+      location: `${PANEL_PATH}/`,
+      'set-cookie': authCookieHeader('', 0),
+      'cache-control': 'no-store',
+    },
+  });
+}
 
 function isHttpUrl(value) {
   try {
@@ -499,7 +817,7 @@ function renderClash(nodes) {
   ].join('\n');
 }
 
-function renderSurge(nodes, baseUrl, accessToken) {
+function renderSurge(nodes, baseUrl) {
   const proxies = nodes
     .filter((node) => node.type === 'vmess' || node.type === 'trojan')
     .map((node) => {
@@ -527,54 +845,26 @@ function renderSurge(nodes, baseUrl, accessToken) {
     'FINAL,Proxy',
     '',
     '; token-protected subscription',
-    `; ${baseUrl}?token=${accessToken}`,
+    `; ${baseUrl}`,
   ].join('\n');
 }
 
-function createShortId(length = 10) {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  const bytes = crypto.getRandomValues(new Uint8Array(length));
-  let out = '';
-  for (let i = 0; i < length; i++) {
-    out += chars[bytes[i] % chars.length];
-  }
-  return out;
-}
-
-async function createUniqueShortId(env, tries = 8) {
-  for (let i = 0; i < tries; i++) {
-    const id = createShortId(10);
-    const exists = await env.SUB_STORE.get(`sub:${id}`);
-    if (!exists) return id;
-  }
-  throw new Error('无法生成唯一短链接，请稍后再试');
-}
-
-function normalizeLines(value = '') {
-  return String(value)
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .sort()
-    .join('\n');
-}
-
-async function sha256Hex(input) {
-  const data = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return [...new Uint8Array(digest)]
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-async function buildDedupHash(body) {
-  const normalized = {
-    nodeLinks: normalizeLines(body.nodeLinks || ''),
-    preferredIps: normalizeLines(body.preferredIps || ''),
-    namePrefix: String(body.namePrefix || '').trim(),
-    keepOriginalHost: body.keepOriginalHost !== false,
+// 订阅链接固定为 /sub/default?token=<TOKEN>，target 用于切换格式
+async function buildFixedUrls(origin, env) {
+  const token = await getSubToken(env);
+  const base = `${origin}/sub/${PROFILE_ID}`;
+  const withTarget = (target) => {
+    const params = [];
+    if (token) params.push(`token=${encodeURIComponent(token)}`);
+    if (target) params.push(`target=${target}`);
+    return params.length ? `${base}?${params.join('&')}` : base;
   };
-  return sha256Hex(JSON.stringify(normalized));
+  return {
+    auto: withTarget(''),
+    raw: withTarget('raw'),
+    clash: withTarget('clash'),
+    surge: withTarget('surge'),
+  };
 }
 
 async function handleGenerate(request, env, url) {
@@ -585,65 +875,41 @@ async function handleGenerate(request, env, url) {
     return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
   }
 
-  const baseNodes = parseRawLinks(body.nodeLinks || '');
-  const { endpoints: preferredEndpoints, warnings: preferredWarnings } =
-    await parsePreferredEndpoints(body.preferredIps || '');
-
-  if (!baseNodes.length) return json({ ok: false, error: '没有识别到可用节点' }, 400);
-  if (!preferredEndpoints.length) return json({ ok: false, error: '没有识别到可用优选地址' }, 400);
-
+  const nodeLinks = String(body.nodeLinks || '');
+  const preferredIps = String(body.preferredIps || '');
   const options = {
     namePrefix: body.namePrefix || '',
     keepOriginalHost: body.keepOriginalHost !== false,
   };
 
-  const nodes = buildNodes(baseNodes, preferredEndpoints, options);
+  const baseNodes = parseRawLinks(nodeLinks);
+  const { endpoints: preferredEndpoints, warnings: preferredWarnings } =
+    await parsePreferredEndpoints(preferredIps);
 
-  const payload = {
-    version: 1,
-    createdAt: new Date().toISOString(),
-    options,
-    nodes,
-  };
-
-  const dedupHash = await buildDedupHash(body);
-  const dedupKey = `dedup:${dedupHash}`;
-
-  let id = await env.SUB_STORE.get(dedupKey);
-
-  if (!id) {
-    id = await createUniqueShortId(env);
-    const ttl = 60 * 60 * 24 * 7; // 7天
-
-    await env.SUB_STORE.put(`sub:${id}`, JSON.stringify(payload), {
-      expirationTtl: ttl,
-    });
-
-    await env.SUB_STORE.put(dedupKey, id, {
-      expirationTtl: ttl,
-    });
+  if (!baseNodes.length) return json({ ok: false, error: '没有识别到可用节点' }, 400);
+  if (!preferredEndpoints.length) {
+    return json({ ok: false, error: '没有识别到可用优选地址' }, 400);
   }
 
-  const origin = url.origin;
-  const accessToken = env.SUB_ACCESS_TOKEN || '';
-  const withToken = (target) =>
-    `${origin}/sub/${id}${
-      target
-        ? `?target=${target}&token=${encodeURIComponent(accessToken)}`
-        : `?token=${encodeURIComponent(accessToken)}`
-    }`;
+  // 只保存原始输入，读取订阅时再实时展开，保证列表更新能立即生效
+  const config = {
+    version: 2,
+    updatedAt: new Date().toISOString(),
+    nodeLinks,
+    preferredIps,
+    options,
+  };
+
+  await env.SUB_STORE.put(CONFIG_KEY, JSON.stringify(config));
+
+  // 预览用当次展开结果；链接固定不变
+  const nodes = buildNodes(baseNodes, preferredEndpoints, options);
 
   return json({
     ok: true,
-    storage: 'kv',
-    deduplicated: true,
-    shortId: id,
-    urls: {
-      auto: withToken(''),
-      raw: withToken('raw'),
-      clash: withToken('clash'),
-      surge: withToken('surge'),
-    },
+    storage: 'kv-config',
+    fixed: true,
+    urls: await buildFixedUrls(url.origin, env),
     counts: {
       inputNodes: baseNodes.length,
       preferredEndpoints: preferredEndpoints.length,
@@ -659,52 +925,102 @@ async function handleGenerate(request, env, url) {
     })),
     warnings: [
       ...preferredWarnings,
-      ...(accessToken
+      ...(getAccessPassword(env) ? [] : ['未检测到 PASSWORD 变量，面板将没有登录保护。']),
+      ...(String(env.SUB_ACCESS_TOKEN || '').trim()
         ? []
-        : ['未检测到 SUB_ACCESS_TOKEN，订阅链接将没有第二层访问保护。']),
+        : ['未检测到 SUB_ACCESS_TOKEN 变量，订阅链接将使用由 PASSWORD 派生的 token。']),
     ],
   });
 }
 
-function validateAccessToken(url, env) {
-  const expected = env.SUB_ACCESS_TOKEN;
-  if (!expected) return { ok: true };
-  const provided = url.searchParams.get('token') || '';
-  if (!provided || provided !== expected) {
-    return { ok: false, response: text('Forbidden: invalid token', 403) };
-  }
-  return { ok: true };
+async function handleConfig(url, env) {
+  const raw = await env.SUB_STORE.get(CONFIG_KEY);
+  const config = raw ? JSON.parse(raw) : null;
+
+  return json({
+    ok: true,
+    saved: Boolean(config),
+    urls: await buildFixedUrls(url.origin, env),
+    config: config
+      ? {
+          updatedAt: config.updatedAt,
+          nodeLinks: config.nodeLinks,
+          preferredIps: config.preferredIps,
+          namePrefix: config.options?.namePrefix || '',
+          keepOriginalHost: config.options?.keepOriginalHost !== false,
+        }
+      : null,
+  });
 }
 
-async function handleSub(url, env) {
-  const tokenCheck = validateAccessToken(url, env);
-  if (!tokenCheck.ok) return tokenCheck.response;
+// 订阅鉴权：?token=<SUB_ACCESS_TOKEN>，或带有效登录 Cookie（面板内预览也够用）
+async function isSubAuthed(request, url, env) {
+  const token = await getSubToken(env);
+  if (!token) return true; // 既没配 token 也没配密码时不限制
+  const provided = url.searchParams.get('token') || '';
+  if (provided && safeEqual(provided, token)) return true;
+  return isAuthed(request, env);
+}
 
-  const id = url.pathname.split('/').pop();
-  if (!id) return text('missing id', 400);
-
-  const raw = await env.SUB_STORE.get(`sub:${id}`);
-  if (!raw) return text('not found', 404);
-
-  const record = JSON.parse(raw);
-  // 加 &refresh=1 可绕过 5 分钟列表缓存，强制拉取最新列表
-  const forceRefresh = url.searchParams.get('refresh') === '1';
-  // 旧短链里可能存着“URL 被当成 server”的记录，读取时按需修复
-  const repaired = await repairLegacyRecord(record, { forceRefresh });
-  const nodes = repaired.nodes || [];
-  const target = (url.searchParams.get('target') || 'raw').toLowerCase();
-
+function renderSubscription(nodes, target, url, env, shareUrl) {
   if (target === 'clash') {
     return text(renderClash(nodes), 200, 'text/yaml; charset=utf-8');
   }
   if (target === 'surge') {
     return text(
-      renderSurge(nodes, url.origin + url.pathname, env.SUB_ACCESS_TOKEN || ''),
+      renderSurge(nodes, shareUrl || url.origin + url.pathname),
       200,
       'text/plain; charset=utf-8',
     );
   }
   return text(renderRaw(nodes), 200, 'text/plain; charset=utf-8');
+}
+
+// 用固定配置实时生成节点（每次请求都按当前保存的配置重新展开列表）
+async function buildNodesFromConfig(config, forceRefresh) {
+  const baseNodes = parseRawLinks(config.nodeLinks || '');
+  const { endpoints } = await parsePreferredEndpoints(config.preferredIps || '', {
+    forceRefresh,
+  });
+  if (!baseNodes.length || !endpoints.length) return [];
+  return buildNodes(baseNodes, endpoints, config.options || {});
+}
+
+async function handleSub(url, env) {
+  const id = url.pathname.split('/').pop();
+  if (!id) return text('missing id', 400);
+
+  const target = (url.searchParams.get('target') || 'raw').toLowerCase();
+  // 加 &refresh=1 可绕过 5 分钟列表缓存，强制拉取最新列表
+  const forceRefresh = url.searchParams.get('refresh') === '1';
+  const token = await getSubToken(env);
+  const shareUrl = token
+    ? `${url.origin}/sub/${id}?token=${encodeURIComponent(token)}`
+    : `${url.origin}/sub/${id}`;
+
+  // 固定配置链接：每次读取都按保存的配置实时生成
+  if (id === PROFILE_ID) {
+    const rawConfig = await env.SUB_STORE.get(CONFIG_KEY);
+    if (!rawConfig) {
+      return text('尚未保存配置，请先打开面板点击“保存并生成”。', 404);
+    }
+    const config = JSON.parse(rawConfig);
+    const nodes = await buildNodesFromConfig(config, forceRefresh);
+    if (!nodes.length) {
+      return text('配置无法生成节点：节点链接或优选地址为空/展开失败。', 500);
+    }
+    return renderSubscription(nodes, target, url, env, shareUrl);
+  }
+
+  // 兼容历史随机短链（旧的快照记录）
+  const raw = await env.SUB_STORE.get(`sub:${id}`);
+  if (!raw) return text('not found', 404);
+
+  const record = JSON.parse(raw);
+  // 旧短链里可能存着“URL 被当成 server”的记录，读取时按需修复
+  const repaired = await repairLegacyRecord(record, { forceRefresh });
+  const nodes = repaired.nodes || [];
+  return renderSubscription(nodes, target, url, env, shareUrl);
 }
 
 export default {
@@ -721,14 +1037,70 @@ export default {
       });
     }
 
-    if (request.method === 'POST' && url.pathname === '/api/generate') {
-      return handleGenerate(request, env, url);
+    const pathname = url.pathname;
+    const authed = await isAuthed(request, env);
+
+    // 登录 / 登出
+    if (pathname === LOGIN_PATH || pathname === `${LOGIN_PATH}/`) {
+      if (request.method === 'POST') return handleLogin(request, env);
+      if (authed) {
+        return new Response(null, {
+          status: 303,
+          headers: { location: `${PANEL_PATH}/`, 'cache-control': 'no-store' },
+        });
+      }
+      return renderLoginPage();
+    }
+    if (pathname === LOGOUT_PATH) return handleLogout();
+
+    // 唯一的后台入口：/admin
+    if (pathname === PANEL_PATH || pathname === `${PANEL_PATH}/`) {
+      if (!authed) return renderLoginPage();
+      return renderPanel(request, env);
     }
 
-    if (request.method === 'GET' && url.pathname.startsWith('/sub/')) {
-      return handleSub(url, env);
+    // 面板下的接口与静态资源
+    if (pathname.startsWith(`${PANEL_PATH}/`)) {
+      const rest = pathname.slice(PANEL_PATH.length);
+      if (!authed) {
+        if (rest === '/api/config' || rest === '/api/generate') {
+          return json({ ok: false, error: 'unauthorized' }, 401);
+        }
+        // 未登录访问静态资源同样伪装，不暴露面板存在
+        return nginxFakeResponse();
+      }
+
+      const inner = new URL(`${rest}${url.search}`, url.origin);
+      if (request.method === 'POST' && rest === '/api/generate') {
+        return handleGenerate(request, env, inner);
+      }
+      if (request.method === 'GET' && rest === '/api/config') {
+        return handleConfig(inner, env);
+      }
+      // 只放行已知静态资源，其余一律伪装，避免 single-page-application 兜底泄露面板
+      if (request.method === 'GET' && isStaticAsset(rest)) {
+        return env.ASSETS.fetch(
+          new Request(new URL(rest, url.origin).toString(), { method: 'GET' }),
+        );
+      }
+      return nginxFakeResponse();
     }
 
-    return env.ASSETS.fetch(request);
+    // 订阅链接：/sub/<id>?token=...&target=clash
+    if (pathname.startsWith('/sub/')) {
+      if (await isSubAuthed(request, url, env)) return handleSub(url, env);
+      return nginxFakeResponse();
+    }
+
+    // 兼容旧的 /<PASSWORD>/sub/<id> 订阅地址，避免已导入的客户端失效（只放行订阅，不开放面板）
+    const legacyPassword = getAccessPassword(env).replace(/^\/+|\/+$/g, '');
+    if (legacyPassword && pathname.startsWith(`/${legacyPassword}/sub/`)) {
+      const innerPath = pathname.slice(legacyPassword.length + 1);
+      const inner = new URL(`${innerPath}${url.search}`, url.origin);
+      return handleSub(inner, env);
+    }
+
+    // 其余所有路径一律伪装成 nginx 默认页
+    return nginxFakeResponse();
   },
 };

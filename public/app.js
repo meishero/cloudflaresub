@@ -33,6 +33,53 @@ const preferredIpsInput = document.getElementById('preferredIps');
 const expandUrlBtn = document.getElementById('expandUrlBtn');
 const fillUrlBtn = document.getElementById('fillUrlBtn');
 const urlExpandStatus = document.getElementById('urlExpandStatus');
+// 面板已由 /admin 登录态保护，接口直接走相对路径（依赖页面里的 <base>）
+function apiPath(path) {
+  return path.replace(/^\//, '');
+}
+
+function fillResultUrls(urls) {
+  autoUrl.value = urls.auto;
+  rawUrl.value = urls.raw;
+  document.getElementById('rocketUrl').value = urls.raw;
+  clashUrl.value = urls.clash;
+  surgeUrl.value = urls.surge;
+  emptyState.classList.add('hidden');
+}
+
+// 打开面板时，回显上次保存的配置
+async function loadSavedConfig() {
+  try {
+    const response = await fetch(apiPath('/api/config'));
+    if (!response.ok) {
+      if (response.status === 401) {
+        urlExpandStatus.textContent = '登录状态已失效，请重新打开 /admin 登录。';
+        location.href = '/admin';
+      }
+      return;
+    }
+    const data = await response.json();
+    if (!data.ok) return;
+
+    if (data.config) {
+      document.getElementById('nodeLinks').value = data.config.nodeLinks || '';
+      preferredIpsInput.value = data.config.preferredIps || '';
+      document.getElementById('namePrefix').value = data.config.namePrefix || '';
+      document.getElementById('keepOriginalHost').checked =
+        data.config.keepOriginalHost !== false;
+      fillResultUrls(data.urls);
+      urlExpandStatus.textContent = data.config.updatedAt
+        ? `已载入 ${new Date(data.config.updatedAt).toLocaleString()} 保存的配置。`
+        : '已载入保存的配置。';
+    } else if (data.urls) {
+      fillResultUrls(data.urls);
+    }
+  } catch {
+    // 静默失败，不影响手动填写
+  }
+}
+
+loadSavedConfig();
 
 function isHttpUrl(value) {
   try {
@@ -145,10 +192,10 @@ form.addEventListener('submit', async (event) => {
   };
 
   submitBtn.disabled = true;
-  submitBtn.textContent = '生成中...';
+  submitBtn.textContent = '保存中...';
 
   try {
-    const response = await fetch('/api/generate', {
+    const response = await fetch(apiPath('/api/generate'), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -158,16 +205,10 @@ form.addEventListener('submit', async (event) => {
 
     const data = await response.json();
     if (!response.ok || !data.ok) {
-      throw new Error(data.error || '生成失败');
+      throw new Error(data.error || '保存失败');
     }
 
-    autoUrl.value = data.urls.auto;
-    rawUrl.value = data.urls.raw;
-    document.getElementById('rocketUrl').value = data.urls.raw;
-    clashUrl.value = data.urls.clash;
-    surgeUrl.value = data.urls.surge;
-
-    emptyState.classList.add('hidden');
+    fillResultUrls(data.urls);
 
     document.getElementById('statInputNodes').textContent = data.counts.inputNodes;
     document.getElementById('statEndpoints').textContent = data.counts.preferredEndpoints;
@@ -187,10 +228,12 @@ form.addEventListener('submit', async (event) => {
       )
       .join('');
 
+    const notes = ['配置已保存，订阅链接固定不变。'];
     if (Array.isArray(data.warnings) && data.warnings.length) {
-      warningBox.textContent = data.warnings.join('\n');
-      warningBox.classList.remove('hidden');
+      notes.push(...data.warnings);
     }
+    warningBox.textContent = notes.join('\n');
+    warningBox.classList.remove('hidden');
 
     resultSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (error) {
@@ -198,7 +241,7 @@ form.addEventListener('submit', async (event) => {
     warningBox.classList.remove('hidden');
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = '生成订阅';
+    submitBtn.textContent = '保存并生成';
   }
 });
 
