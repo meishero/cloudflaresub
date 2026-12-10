@@ -542,8 +542,30 @@ function parseVmess(link) {
   };
 }
 
+// xhttp 的 extra 参数是 URL 编码的 JSON，里面还有 xmux（连接复用）设置
+function parseExtraJson(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseUrlLike(link, type) {
   const u = new URL(link);
+  const extraRaw = u.searchParams.get('extra') || '';
+  const extraJson = parseExtraJson(extraRaw);
+
+  // mode / xPaddingBytes 可能写在独立参数里，也可能只在 extra JSON 里
+  const mode =
+    u.searchParams.get('mode') || (extraJson?.mode ? String(extraJson.mode) : '');
+  const xPaddingBytes =
+    u.searchParams.get('x_padding_bytes') ||
+    u.searchParams.get('xPaddingBytes') ||
+    (extraJson?.xPaddingBytes ? String(extraJson.xPaddingBytes) : '');
+
   return {
     type,
     name: decodeURIComponent(u.hash.replace(/^#/, '')) || type,
@@ -559,6 +581,11 @@ function parseUrlLike(link, type) {
     fp: u.searchParams.get('fp') || '',
     alpn: u.searchParams.get('alpn') || '',
     flow: u.searchParams.get('flow') || '',
+    encryption: u.searchParams.get('encryption') || '',
+    mode,
+    extraRaw,
+    xhttpExtra: extraJson,
+    xPaddingBytes,
   };
 }
 
@@ -648,6 +675,13 @@ function encodeVless(node) {
   if (node.alpn) url.searchParams.set('alpn', node.alpn);
   if (node.fp) url.searchParams.set('fp', node.fp);
   if (node.flow) url.searchParams.set('flow', node.flow);
+  if (node.encryption) url.searchParams.set('encryption', node.encryption);
+  // xhttp 专属参数：少写 mode / extra / x_padding_bytes 客户端行为会变
+  if (node.network === 'xhttp') {
+    if (node.mode) url.searchParams.set('mode', node.mode);
+    if (node.xPaddingBytes) url.searchParams.set('x_padding_bytes', node.xPaddingBytes);
+    if (node.extraRaw) url.searchParams.set('extra', node.extraRaw);
+  }
   url.hash = node.name;
   return url.toString();
 }
@@ -677,6 +711,14 @@ function renderRaw(nodes) {
   return b64EncodeUtf8(lines.join('\n'));
 }
 
+// Clash 的 server 必须是字符串：IPv6 直接写裸地址并加引号，
+// 否则 `server: [2606:...]` 会被 YAML 当成数组，mihomo 直接报错
+function yamlServer(server) {
+  const raw = String(server || '').trim();
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  return bare.includes(':') ? `"${bare}"` : bare;
+}
+
 function renderClash(nodes) {
   const proxies = nodes
     .map((node) => {
@@ -684,7 +726,7 @@ function renderClash(nodes) {
         const lines = [
           `  - name: "${escapeYaml(node.name)}"`,
           `    type: vmess`,
-          `    server: ${node.server}`,
+          `    server: ${yamlServer(node.server)}`,
           `    port: ${node.port}`,
           `    uuid: ${node.uuid}`,
           `    alterId: 0`,
@@ -714,7 +756,7 @@ function renderClash(nodes) {
         const lines = [
           `  - name: "${escapeYaml(node.name)}"`,
           `    type: vless`,
-          `    server: ${node.server}`,
+          `    server: ${yamlServer(node.server)}`,
           `    port: ${node.port}`,
           `    uuid: ${node.uuid}`,
           `    udp: true`,
@@ -726,6 +768,30 @@ function renderClash(nodes) {
           lines.push(`    servername: "${escapeYaml(node.sni)}"`);
         }
 
+        // TLS 指纹 / ALPN / flow / encryption：vless 节点缺这些参数会连不上或性能异常
+        if (node.fp) {
+          lines.push(`    client-fingerprint: ${node.fp}`);
+        }
+        if (node.alpn) {
+          const alpnList = node.alpn
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean);
+          if (alpnList.length) {
+            lines.push(`    alpn: [${alpnList.map((item) => `"${item}"`).join(', ')}]`);
+          }
+        }
+        if (node.flow) {
+          lines.push(`    flow: ${node.flow}`);
+        }
+        if (node.encryption) {
+          lines.push(
+            node.encryption === 'none'
+              ? `    encryption: ""`
+              : `    encryption: "${escapeYaml(node.encryption)}"`,
+          );
+        }
+
         if ((node.network || 'ws') === 'ws') {
           lines.push(
             `    ws-opts:`,
@@ -735,6 +801,41 @@ function renderClash(nodes) {
           );
         }
 
+        if (node.network === 'xhttp') {
+          lines.push('    xhttp-opts:');
+          lines.push(`      path: "${escapeYaml(node.path || '/')}"`);
+          if (node.host) {
+            lines.push(`      host: "${escapeYaml(node.host)}"`);
+          }
+          if (node.mode) {
+            lines.push(`      mode: ${node.mode}`);
+          }
+          if (node.xPaddingBytes) {
+            lines.push(`      x-padding-bytes: "${node.xPaddingBytes}"`);
+          }
+          // extra.xmux 就是 mihomo 的 reuse-settings（连接复用）
+          const xmux = node.xhttpExtra?.xmux;
+          if (xmux && typeof xmux === 'object') {
+            const reuseFields = [
+              ['max-concurrency', xmux.maxConcurrency],
+              ['max-connections', xmux.maxConnections],
+              ['c-max-reuse-times', xmux.cMaxReuseTimes],
+              ['h-max-request-times', xmux.hMaxRequestTimes],
+              ['h-max-reusable-secs', xmux.hMaxReusableSecs],
+              ['h-keep-alive-period', xmux.hKeepAlivePeriod],
+            ].filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '');
+
+            if (reuseFields.length) {
+              lines.push('      reuse-settings:');
+              for (const [key, value] of reuseFields) {
+                lines.push(
+                  `        ${key}: ${typeof value === 'number' ? value : `"${value}"`}`,
+                );
+              }
+            }
+          }
+        }
+
         return lines.join('\n');
       }
 
@@ -742,7 +843,7 @@ function renderClash(nodes) {
         const lines = [
           `  - name: "${escapeYaml(node.name)}"`,
           `    type: trojan`,
-          `    server: ${node.server}`,
+          `    server: ${yamlServer(node.server)}`,
           `    port: ${node.port}`,
           `    password: "${escapeYaml(node.password || '')}"`,
           `    udp: true`,

@@ -27,6 +27,7 @@
 - 订阅链接用 `?token=<SUB_ACCESS_TOKEN>` 鉴权，客户端不需要登录；兼容旧的 `/<PASSWORD>/sub/default` 地址
 - 兼容历史 `/sub/:id?token=` 随机短链
 - 支持导出：Raw（Base64）/ Clash（YAML）/ Surge（文本）
+- Clash 导出会完整保留传输层与 TLS 参数：`ws` 的 `path`/`Host`、`xhttp` 的 `path`/`host`/`mode`/`x-padding-bytes`/`reuse-settings`（对应链接里的 `extra.xmux`），以及 `alpn`、`client-fingerprint`（`fp`）、`flow`、`encryption`
 
 ## 项目结构
 
