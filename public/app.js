@@ -191,10 +191,8 @@ form.addEventListener('submit', async (event) => {
     keepOriginalHost: document.getElementById('keepOriginalHost').checked,
   };
 
-  // 节点框可以为空，前提是优选框里有 $$ 外部订阅
-  const hasExternalSub = /^\s*\$\$/m.test(payload.preferredIps);
-  if (!payload.nodeLinks.trim() && !hasExternalSub) {
-    warningBox.textContent = '请至少粘贴一个节点链接，或在优选框里写一行 $$ 外部订阅。';
+  if (!payload.nodeLinks.trim()) {
+    warningBox.textContent = '请先粘贴至少一个节点链接（订阅里抠出来的 IP/端口会套用到这些节点上）。';
     warningBox.classList.remove('hidden');
     return;
   }
@@ -237,11 +235,6 @@ form.addEventListener('submit', async (event) => {
       .join('');
 
     const notes = ['配置已保存，订阅链接固定不变。'];
-    if (data.counts && data.counts.externalSubs) {
-      notes.push(
-        `已并入 ${data.counts.externalSubs} 个外部订阅，贡献 ${data.counts.externalNodes} 个节点。`,
-      );
-    }
     if (Array.isArray(data.warnings) && data.warnings.length) {
       notes.push(...data.warnings);
     }

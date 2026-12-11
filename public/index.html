@@ -43,7 +43,7 @@
             ></textarea>
             <p class="hint">
               重点兼容自建 VMess / VLESS / Trojan 的 WS + TLS 常见写法。
-              如果第 2 栏只放外部订阅（<code>$$</code> 开头），这里可以留空。
+              订阅里的 IP/端口会套用到这里的节点参数上，所以这里必须至少有一个节点。
             </p>
           </div>
 
@@ -58,11 +58,9 @@
 104.17.2.3:2053#HK-02
 cf.example.com:443#US-Edge
 
-也可以只填一行列表 URL：
-https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dianxin.txt
-
-还可以引入外部订阅（$$ 开头，节点会并入结果）：
-$$https://58807.cc.cd/sub?uuid=xxx&type=ws&path=%2Fjs%2Fasset"
+也可以填任一链接（自动识别内容）：
+https://raw.githubusercontent.com/.../best_ip_dianxin.txt
+https://58807.cc.cd/sub?uuid=xxx&type=ws&path=%2Fjs%2Fasset"
               required
             ></textarea>
             <p class="hint">
@@ -70,8 +68,9 @@ $$https://58807.cc.cd/sub?uuid=xxx&type=ws&path=%2Fjs%2Fasset"
               填 <code>http(s)</code> 列表链接时，服务端会自动拉取并展开；<code>#</code> 开头的整行注释会忽略。
             </p>
             <p class="hint">
-              以 <code>$$</code> 开头的一行是<b>外部订阅</b>：服务端会拉取该订阅，把里面的节点原样并入输出，不参与优选替换。
-              地址只写到 <code>?</code> 或 <code>&amp;</code> 结尾时，会自动用上面第一个节点补齐 <code>uuid/type/path/sni</code> 等参数。
+              一个链接拉回来的内容会自动识别：<b>地址列表</b>（<code>IP[:端口][#备注]</code>）直接用；
+              如果是<b>节点订阅</b>（<code>vless://</code>、<code>vmess://</code>、<code>trojan://</code> 等，含 base64），
+              就把其中的 <b>IP/域名、端口、备注</b> 抠出来变成同样格式的地址列表，再和第 1 栏的节点组装。
             </p>
             <p id="urlExpandStatus" class="hint"></p>
             <div class="actions">

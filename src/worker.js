@@ -47,11 +47,6 @@ const LIST_FETCH_TIMEOUT_MS = 10000;
 const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
 const addressListCache = new Map();
 
-// 优选输入框里以 $$ 开头的行 = 外部订阅地址，拉回来的节点会并入最终输出
-// 例：$$https://58807.cc.cd/sub?uuid=...&type=ws
-const EXTERNAL_SUB_PREFIX = '$$';
-const externalSubCache = new Map();
-
 // 固定配置：KV 中保存“原始输入”，订阅链接固定为 /sub/<PROFILE_ID>
 const CONFIG_KEY = 'config:default';
 const PROFILE_ID = 'default';
@@ -400,12 +395,12 @@ function cleanAddressLines(text) {
     .filter((line) => line && !/^[#;]/.test(line) && !/^\/\//.test(line));
 }
 
-async function fetchAddressList(rawUrl, forceRefresh = false) {
+async function fetchRemoteBody(rawUrl, forceRefresh = false) {
   const url = normalizeListUrl(rawUrl);
   if (!forceRefresh) {
     const cached = addressListCache.get(url);
     if (cached && cached.expiresAt > Date.now()) {
-      return cached.lines;
+      return cached.body;
     }
   }
 
@@ -419,13 +414,70 @@ async function fetchAddressList(rawUrl, forceRefresh = false) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = await response.text();
     if (body.length > MAX_LIST_BYTES) throw new Error('列表内容超过 2MB，已拒绝展开');
-    const lines = cleanAddressLines(body);
-    if (!lines.length) throw new Error('列表中没有可用地址');
-    addressListCache.set(url, { lines, expiresAt: Date.now() + LIST_CACHE_TTL_MS });
-    return lines;
+    addressListCache.set(url, { body, expiresAt: Date.now() + LIST_CACHE_TTL_MS });
+    return body;
   } finally {
     clearTimeout(timer);
   }
+}
+
+// 粗判一段文本是不是“节点链接列表”（明文或 base64 订阅），避免对纯地址列表逐行做 base64 解码
+function looksLikeNodeContent(body) {
+  const text = String(body || '');
+  if (/(vmess|vless|trojan|ss|ssr|hysteria2?|tuic|snell):\/\//i.test(text)) return true;
+  const compact = text.replace(/\s+/g, '');
+  return compact.length > 40 && /^[A-Za-z0-9+/=_-]+$/.test(compact);
+}
+
+// 把一个 URL 拉回来的内容转成端点列表：
+// 1) 内容是节点链接 → 抠出 server / 端口 / 备注
+// 2) 内容是 IP[:端口][#备注] 列表 → 原样当端点
+async function resolveUrlEndpoints(rawUrl, options = {}) {
+  const body = await fetchRemoteBody(rawUrl, options.forceRefresh);
+
+  if (looksLikeNodeContent(body)) {
+    const nodes = parseRawLinks(body);
+    if (nodes.length) {
+      const endpoints = extractEndpointsFromNodes(nodes);
+      if (endpoints.length) return { endpoints, kind: 'nodes' };
+    }
+  }
+
+  const lines = cleanAddressLines(body);
+  if (!lines.length) throw new Error('内容为空，没有可用地址');
+
+  const endpoints = [];
+  const seen = new Set();
+  const push = (endpoint) => {
+    if (!endpoint) return;
+    const key = `${String(endpoint.server).toLowerCase()}:${endpoint.port || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    endpoints.push(endpoint);
+  };
+
+  for (const line of lines) {
+    // 列表里混进节点链接也照样能用
+    if (line.includes('://')) {
+      const nodes = parseRawLinks(line);
+      if (nodes.length) {
+        nodes.forEach((node) => push(nodeToEndpoint(node)));
+        continue;
+      }
+    }
+    push(parseEndpointLine(line));
+  }
+
+  if (!endpoints.length) throw new Error('内容里没有解析到节点或可用地址');
+  return { endpoints, kind: 'list' };
+}
+
+// 只放行像“主机名/IP”的串，避免把上游返回的报错文案当成地址
+function isLikelyHost(server) {
+  const value = String(server || '').trim();
+  if (!value || value.length > 253) return false;
+  if (!/^[A-Za-z0-9._:\-[\]]+$/.test(value)) return false;
+  return /[A-Za-z0-9]/.test(value);
 }
 
 function parseEndpointLine(line) {
@@ -433,8 +485,8 @@ function parseEndpointLine(line) {
   const value = raw.trim();
   if (!value) return null;
   const match = value.match(/^(.*?)(?::(\d+))?$/);
-  const server = match?.[1] || value;
-  if (!server) return null;
+  const server = (match?.[1] || value).trim();
+  if (!isLikelyHost(server)) return null;
   return {
     server,
     port: match?.[2] ? Number(match[2]) : undefined,
@@ -442,90 +494,30 @@ function parseEndpointLine(line) {
   };
 }
 
-// 把节点对象拼成 58807 这类“参数式订阅”需要的 query（不含 server/port）
-function buildSubQueryFromNode(node) {
-  if (!node) return '';
-  const params = new URLSearchParams();
-  if (node.uuid) params.set('uuid', node.uuid);
-  if (node.alpn) params.set('alpn', node.alpn);
-  if (node.encryption) params.set('encryption', node.encryption);
-  if (node.fp) params.set('fp', node.fp);
-  if (node.host) params.set('host', node.host);
-  if (node.path) params.set('path', node.path);
-  if (node.tls) params.set('security', 'tls');
-  if (node.sni) params.set('sni', node.sni);
-  if (node.network) params.set('type', node.network);
-  if (node.flow) params.set('flow', node.flow);
-  return params.toString();
+// 节点 → 端点：只取 IP/域名、端口、备注，协议/path/SNI 等交回自己的节点模板
+function nodeToEndpoint(node) {
+  const server = String((node && node.server) || '').trim();
+  if (!server || isHttpUrl(server)) return null;
+  return {
+    server,
+    port: Number(node.port) || undefined,
+    remark: String(node.name || '').trim(),
+  };
 }
 
-// $$ 行末尾是 ? 或 & 时，用节点链接框里的第一个节点自动补齐参数
-function resolveExternalSubUrl(rawUrl, baseNodes) {
-  const url = String(rawUrl || '').trim();
-  if (!/[?&]$/.test(url)) return url;
-  const node = (baseNodes || []).find((n) => n.type === 'vless') || (baseNodes || [])[0];
-  if (!node) return url;
-  return url + buildSubQueryFromNode(node);
-}
-
-async function fetchExternalNodes(urls, options = {}) {
-  const nodes = [];
-  const warnings = [];
-
-  for (const rawUrl of urls) {
-    const url = normalizeListUrl(rawUrl);
-    let body = null;
-
-    if (!options.forceRefresh) {
-      const cached = externalSubCache.get(url);
-      if (cached && cached.expiresAt > Date.now()) body = cached.body;
-    }
-
-    if (body == null) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), LIST_FETCH_TIMEOUT_MS);
-      try {
-        const response = await fetch(url, { signal: controller.signal, redirect: 'follow' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        body = await response.text();
-        if (body.length > MAX_LIST_BYTES) throw new Error('订阅内容超过 2MB，已拒绝展开');
-        externalSubCache.set(url, { body, expiresAt: Date.now() + LIST_CACHE_TTL_MS });
-      } catch (error) {
-        warnings.push(`外部订阅拉取失败 ${url}：${error.message}`);
-        continue;
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    const parsed = parseRawLinks(body);
-    if (!parsed.length) {
-      warnings.push(`外部订阅里没有解析到节点 ${url}`);
-      continue;
-    }
-    nodes.push(...parsed);
-  }
-
-  return { nodes, warnings };
-}
-
-// 同一节点可能同时来自模板展开和外部订阅，按 协议+凭据+地址+端口 去重
-function dedupeNodes(nodes) {
+// 一批节点 → 端点列表，按 server:端口 去重
+function extractEndpointsFromNodes(nodes) {
+  const endpoints = [];
   const seen = new Set();
-  const output = [];
-  for (const node of nodes) {
-    const key = [
-      node.type,
-      node.uuid || node.password || '',
-      node.server,
-      node.port,
-      node.network || '',
-    ].join('|');
+  for (const node of nodes || []) {
+    const endpoint = nodeToEndpoint(node);
+    if (!endpoint) continue;
+    const key = `${endpoint.server.toLowerCase()}:${endpoint.port || ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    output.push(node);
+    endpoints.push(endpoint);
   }
-  return output;
+  return endpoints;
 }
 
 async function parsePreferredEndpoints(input, options = {}) {
@@ -534,55 +526,47 @@ async function parsePreferredEndpoints(input, options = {}) {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  const expandedLines = [];
-  const externalSubs = [];
+  const endpoints = [];
   const warnings = [];
+  const seen = new Set();
+
+  const push = (endpoint) => {
+    if (!endpoint) return;
+    const key = `${String(endpoint.server).toLowerCase()}:${endpoint.port || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    endpoints.push(endpoint);
+  };
+  const pushAll = (list) => (list || []).forEach(push);
 
   for (const line of lines) {
     // 整行注释跳过（注意：# 后面跟备注是合法地址，只有 # 在行首才是注释）
     if (/^[#;]/.test(line) || /^\/\//.test(line)) continue;
 
-    // $$ 开头 = 外部订阅，拉回来的节点并入输出，不参与优选展开
-    if (line.startsWith(EXTERNAL_SUB_PREFIX)) {
-      const rawUrl = line.slice(EXTERNAL_SUB_PREFIX.length).trim();
-      if (!rawUrl) {
-        warnings.push('外部订阅地址为空，已跳过');
-        continue;
-      }
-      const resolved = resolveExternalSubUrl(rawUrl, options.baseNodes);
-      if (!isHttpUrl(resolved)) {
-        warnings.push(`外部订阅地址无效：${rawUrl}`);
-        continue;
-      }
-      externalSubs.push(resolved);
-      continue;
-    }
-
+    // 链接：返回地址列表或节点订阅都行，自动识别
     if (isHttpUrl(line)) {
       try {
-        expandedLines.push(...(await fetchAddressList(line, options.forceRefresh)));
+        const result = await resolveUrlEndpoints(line, options);
+        pushAll(result.endpoints);
       } catch (error) {
         warnings.push(`列表拉取失败 ${line}：${error.message}`);
       }
       continue;
     }
 
-    expandedLines.push(line);
+    // 直接粘进来的节点链接，也照样抠出地址
+    if (line.includes('://')) {
+      const nodes = parseRawLinks(line);
+      if (nodes.length) {
+        pushAll(extractEndpointsFromNodes(nodes));
+        continue;
+      }
+    }
+
+    push(parseEndpointLine(line));
   }
 
-  const endpoints = [];
-  const seen = new Set();
-  for (const line of expandedLines) {
-    const endpoint = parseEndpointLine(line);
-    if (!endpoint) continue;
-    // 同一 IP:端口 只保留第一条，避免列表重复导致节点数翻倍
-    const key = `${endpoint.server}:${endpoint.port || ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    endpoints.push(endpoint);
-  }
-
-  return { endpoints, warnings, externalSubs };
+  return { endpoints, warnings };
 }
 
 // 兼容改动前生成的旧短链：那时 URL 被当成了一个普通 server 写进 KV
@@ -730,7 +714,22 @@ function parseRawLinks(input) {
 function buildNodes(baseNodes, preferredEndpoints, options = {}) {
   const output = [];
   const prefix = (options.namePrefix || '').trim();
+  const usedNames = new Set();
   let counter = 0;
+
+  // 订阅里的备注可能重名，重名节点在 mihomo 里会直接报错，这里强制唯一
+  const uniqueName = (name) => {
+    if (!usedNames.has(name)) {
+      usedNames.add(name);
+      return name;
+    }
+    let index = 2;
+    while (usedNames.has(`${name} #${index}`)) index += 1;
+    const finalName = `${name} #${index}`;
+    usedNames.add(finalName);
+    return finalName;
+  };
+
   for (const node of baseNodes) {
     for (const ep of preferredEndpoints) {
       counter += 1;
@@ -741,7 +740,7 @@ function buildNodes(baseNodes, preferredEndpoints, options = {}) {
       else nameParts.push(String(counter));
       output.push({
         ...node,
-        name: nameParts.join(' | '),
+        name: uniqueName(nameParts.join(' | ')),
         server: ep.server,
         port: ep.port || node.port,
         host: options.keepOriginalHost ? node.host : '',
@@ -1094,10 +1093,10 @@ async function handleGenerate(request, env, url) {
   const result = await buildAllNodes({ nodeLinks, preferredIps, options });
   const nodes = result.nodes;
 
-  if (!result.baseNodes.length && !result.externalSubs.length) {
+  if (!result.baseNodes.length) {
     return json({ ok: false, error: '没有识别到可用节点' }, 400);
   }
-  if (!result.endpoints.length && !result.externalSubs.length) {
+  if (!result.endpoints.length) {
     const detail = result.warnings.length ? `：${result.warnings.join('；')}` : '';
     return json({ ok: false, error: `没有识别到可用优选地址${detail}` }, 400);
   }
@@ -1130,8 +1129,6 @@ async function handleGenerate(request, env, url) {
     counts: {
       inputNodes: result.baseNodes.length,
       preferredEndpoints: result.endpoints.length,
-      externalSubs: result.externalSubs.length,
-      externalNodes: result.externalNodeCount,
       outputNodes: nodes.length,
     },
     preview: nodes.slice(0, 20).map((node) => ({
@@ -1195,34 +1192,20 @@ function renderSubscription(nodes, target, url, env, shareUrl) {
   return text(renderRaw(nodes), 200, 'text/plain; charset=utf-8');
 }
 
-// 统一生成入口：模板节点 × 优选端点，再并入 $$ 外部订阅里的节点
+// 统一生成入口：模板节点 × 优选端点（手写地址 + 各类链接展开出来的地址）
 async function buildAllNodes(config, options = {}) {
   const forceRefresh = Boolean(options.forceRefresh);
   const baseNodes = parseRawLinks(config.nodeLinks || '');
-  const {
-    endpoints,
-    warnings: listWarnings,
-    externalSubs,
-  } = await parsePreferredEndpoints(config.preferredIps || '', { forceRefresh, baseNodes });
+  const { endpoints, warnings } = await parsePreferredEndpoints(config.preferredIps || '', {
+    forceRefresh,
+  });
 
-  const generated =
+  const nodes =
     baseNodes.length && endpoints.length
       ? buildNodes(baseNodes, endpoints, config.options || {})
       : [];
 
-  const { nodes: externalNodes, warnings: externalWarnings } = await fetchExternalNodes(
-    externalSubs,
-    { forceRefresh },
-  );
-
-  return {
-    nodes: dedupeNodes([...generated, ...externalNodes]),
-    baseNodes,
-    endpoints,
-    externalSubs,
-    externalNodeCount: externalNodes.length,
-    warnings: [...listWarnings, ...externalWarnings],
-  };
+  return { nodes, baseNodes, endpoints, warnings };
 }
 
 // 用固定配置实时生成节点（每次请求都按当前保存的配置重新展开列表）
