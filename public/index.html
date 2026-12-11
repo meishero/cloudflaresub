@@ -40,9 +40,11 @@
               name="nodeLinks"
               rows="10"
               placeholder="支持 vmess://、vless://、trojan://，一行一个。也支持直接粘贴原始 base64 订阅内容。"
-              required
             ></textarea>
-            <p class="hint">重点兼容自建 VMess / VLESS / Trojan 的 WS + TLS 常见写法。</p>
+            <p class="hint">
+              重点兼容自建 VMess / VLESS / Trojan 的 WS + TLS 常见写法。
+              如果第 2 栏只放外部订阅（<code>$$</code> 开头），这里可以留空。
+            </p>
           </div>
 
           <div>
@@ -57,12 +59,19 @@
 cf.example.com:443#US-Edge
 
 也可以只填一行列表 URL：
-https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dianxin.txt"
+https://raw.githubusercontent.com/meishero/cf-bestip/refs/heads/main/best_ip_dianxin.txt
+
+还可以引入外部订阅（$$ 开头，节点会并入结果）：
+$$https://58807.cc.cd/sub?uuid=xxx&type=ws&path=%2Fjs%2Fasset"
               required
             ></textarea>
             <p class="hint">
               支持 <code>IP</code>、<code>IP:端口</code>、<code>域名</code>、<code>域名:端口</code>，<code>#</code> 后面可写备注。
               填 <code>http(s)</code> 列表链接时，服务端会自动拉取并展开；<code>#</code> 开头的整行注释会忽略。
+            </p>
+            <p class="hint">
+              以 <code>$$</code> 开头的一行是<b>外部订阅</b>：服务端会拉取该订阅，把里面的节点原样并入输出，不参与优选替换。
+              地址只写到 <code>?</code> 或 <code>&amp;</code> 结尾时，会自动用上面第一个节点补齐 <code>uuid/type/path/sni</code> 等参数。
             </p>
             <p id="urlExpandStatus" class="hint"></p>
             <div class="actions">
