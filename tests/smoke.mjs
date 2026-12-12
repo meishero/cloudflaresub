@@ -26,6 +26,14 @@ assert.equal(expanded.nodes[0].server, '104.16.1.2');
 assert.equal(expanded.nodes[0].hostHeader, 'edge.example.com');
 assert.equal(expanded.nodes[1].port, 2053);
 
+// 优选地址不带端口时统一 443，不再沿用节点原端口
+const customNode = [
+  { type: 'trojan', name: 'custom-8443', server: 'node.example.com', port: 8443, password: 'x', tls: true },
+];
+const noPort = expandNodes(customNode, [{ host: '104.16.9.9', label: 'NP' }], { keepOriginalHost: true });
+assert.equal(noPort.nodes.length, 1);
+assert.equal(noPort.nodes[0].port, 443);
+
 const raw = renderRawSubscription(expanded.nodes);
 assert.ok(raw.length > 10);
 

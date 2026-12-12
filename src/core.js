@@ -156,7 +156,7 @@ export function expandNodes(baseNodes, endpoints, options = {}) {
     }
 
     endpoints.forEach((endpoint, index) => {
-      const port = endpoint.port || baseNode.port;
+      const port = endpoint.port || 443;
       const label = endpoint.label || `${endpoint.host}:${port}`;
       const suffix = namePrefix ? `${namePrefix}-${index + 1}` : label;
       const clone = deepClone(baseNode);

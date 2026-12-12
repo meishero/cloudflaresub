@@ -68,6 +68,10 @@ https://58807.cc.cd/sub?uuid=xxx&type=ws&path=%2Fjs%2Fasset"
               填 <code>http(s)</code> 列表链接时，服务端会自动拉取并展开；<code>#</code> 开头的整行注释会忽略。
             </p>
             <p class="hint">
+              端口规则：写了 <code>:端口</code> 就用它；<b>不写端口一律按 443</b>（Cloudflare 边缘 443 恒可用），
+              节点链接里原来的端口会被覆盖。
+            </p>
+            <p class="hint">
               一个链接拉回来的内容会自动识别：<b>地址列表</b>（<code>IP[:端口][#备注]</code>）直接用；
               如果是<b>节点订阅</b>（<code>vless://</code>、<code>vmess://</code>、<code>trojan://</code> 等，含 base64），
               就把其中的 <b>IP/域名、端口、备注</b> 抠出来变成同样格式的地址列表，再和第 1 栏的节点组装。

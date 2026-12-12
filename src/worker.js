@@ -742,7 +742,8 @@ function buildNodes(baseNodes, preferredEndpoints, options = {}) {
         ...node,
         name: uniqueName(nameParts.join(' | ')),
         server: ep.server,
-        port: ep.port || node.port,
+        // 优选地址不带端口时统一走 443（Cloudflare 边缘 443 恒可用），不再沿用节点原端口
+        port: ep.port || 443,
         host: options.keepOriginalHost ? node.host : '',
         sni: options.keepOriginalHost ? node.sni : '',
       });
