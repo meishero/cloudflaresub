@@ -834,7 +834,7 @@ function yamlServer(server) {
 // ECH：分享链接里的 ech= 就是 Xray 的 echConfigList，有两种写法
 //   1) 纯 base64 的 ECHConfigList            → mihomo ech-opts.config
 //   2) "<查询域名>+<DNS 服务器地址>"（如 cloudflare-ech.com+https://dns.alidns.com/dns-query）
-//      → mihomo ech-opts.query-server-name（DoH 地址 mihomo 不支持，交给内核自己的 DNS 解析）
+//      → 服务端按该 DoH 去查 HTTPS(65) 记录的 ech，拿到 base64 后同样写成 ech-opts.config
 function parseEch(raw) {
   const value = String(raw || '').trim();
   if (!value) return null;
@@ -851,15 +851,121 @@ function isTlsOn(node) {
   return Boolean(node.tls);
 }
 
+// DoH 解析出的 ECHConfigList 缓存：内存一份（同 isolate 复用）+ KV 一份（跨 isolate、防冷启动重复查询）
+// ECH 记录 TTL 只有几分钟且会轮换，缓存别放太久，避免下发给客户端过期配置
+const ECH_CACHE_TTL_MS = 10 * 60 * 1000;
+const ECH_KV_TTL_SECONDS = 1800;
+const echConfigCache = new Map();
+const DOH_FALLBACKS = [
+  'https://dns.alidns.com/resolve',
+  'https://cloudflare-dns.com/dns-query',
+  'https://dns.google/resolve',
+];
+
+// 从 DNS JSON（application/dns-json）的 HTTPS(65) 记录里抠出 ech 的 base64
+function extractEchFromDnsJson(json) {
+  const answers = Array.isArray(json?.Answer) ? json.Answer : [];
+  for (const answer of answers) {
+    if (Number(answer?.type) !== 65) continue;
+    const data = String(answer?.data || '');
+    const matched = data.match(/(?:^|\s)ech="?([A-Za-z0-9+_\-/=]+)"?/i);
+    if (matched?.[1]) return matched[1];
+  }
+  return '';
+}
+
+async function queryEchConfig(name, resolver) {
+  const urls = [];
+  const custom = String(resolver || '').trim();
+  if (/^https?:\/\//i.test(custom)) {
+    const sep = custom.includes('?') ? '&' : '?';
+    urls.push(`${custom}${sep}name=${encodeURIComponent(name)}&type=65`);
+  }
+  for (const base of DOH_FALLBACKS) {
+    urls.push(`${base}?name=${encodeURIComponent(name)}&type=65`);
+  }
+
+  for (const target of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await fetch(target, {
+        headers: { accept: 'application/dns-json' },
+        signal: controller.signal,
+      });
+      if (!response.ok) continue;
+      const config = extractEchFromDnsJson(await response.json());
+      if (config) return config;
+    } catch {
+      // 换下一个 DoH
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return '';
+}
+
+async function getEchConfig(name, resolver, env) {
+  const now = Date.now();
+  const hit = echConfigCache.get(name);
+  if (hit && hit.expires > now) return hit.config;
+
+  const kvKey = `ech:${name}`;
+  if (env?.SUB_STORE) {
+    try {
+      const cached = await env.SUB_STORE.get(kvKey);
+      if (cached) {
+        echConfigCache.set(name, { config: cached, expires: now + ECH_CACHE_TTL_MS });
+        return cached;
+      }
+    } catch {}
+  }
+
+  const config = await queryEchConfig(name, resolver);
+  if (config) {
+    echConfigCache.set(name, { config, expires: now + ECH_CACHE_TTL_MS });
+    if (env?.SUB_STORE) {
+      try {
+        await env.SUB_STORE.put(kvKey, config, { expirationTtl: ECH_KV_TTL_SECONDS });
+      } catch {}
+    }
+  }
+  return config;
+}
+
+// 渲染 Clash 前先把「域名+DoH」形式的 ech 解析成 base64，写到 node.echConfig
+async function resolveEchConfigs(nodes, env) {
+  const pending = new Map();
+  for (const node of nodes) {
+    const ech = parseEch(node.ech);
+    if (!ech || ech.config || !ech.serverName) continue;
+    if (!pending.has(ech.serverName)) pending.set(ech.serverName, ech.resolver);
+  }
+  if (!pending.size) return;
+
+  await Promise.all(
+    [...pending].map(async ([name, resolver]) => {
+      const config = await getEchConfig(name, resolver, env);
+      if (!config) return;
+      for (const node of nodes) {
+        if (node.echConfig) continue;
+        const ech = parseEch(node.ech);
+        if (ech && ech.serverName === name) node.echConfig = config;
+      }
+    }),
+  );
+}
+
 // 输出 mihomo 的 ech-opts 块（节点没有 ech 或没开 TLS 就返回空数组）
+// 优先 config（base64，客户端不用自己查 DNS）；查不到才退回 query-server-name
 function echOptsLines(node, indent = '    ') {
   const ech = parseEch(node.ech);
   if (!ech || !isTlsOn(node)) return [];
+  const config = node.echConfig || ech.config;
   const lines = [`${indent}ech-opts:`, `${indent}  enable: true`];
-  if (ech.config) {
-    lines.push(`${indent}  config: "${escapeYaml(ech.config)}"`);
-  }
-  if (ech.serverName) {
+  if (config) {
+    lines.push(`${indent}  config: "${escapeYaml(config)}"`);
+  } else if (ech.serverName) {
     lines.push(`${indent}  query-server-name: "${escapeYaml(ech.serverName)}"`);
   }
   return lines;
@@ -1221,8 +1327,10 @@ async function isSubAuthed(request, url, env) {
   return isAuthed(request, env);
 }
 
-function renderSubscription(nodes, target, url, env, shareUrl) {
+async function renderSubscription(nodes, target, url, env, shareUrl) {
   if (target === 'clash') {
+    // Clash 侧把「域名+DoH」形式的 ech 解析成 base64，输出 ech-opts.config
+    await resolveEchConfigs(nodes, env);
     return text(renderClash(nodes), 200, 'text/yaml; charset=utf-8');
   }
   if (target === 'surge') {
