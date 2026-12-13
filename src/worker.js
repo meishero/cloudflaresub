@@ -853,8 +853,8 @@ function isTlsOn(node) {
 
 // DoH 解析出的 ECHConfigList 缓存：内存一份（同 isolate 复用）+ KV 一份（跨 isolate、防冷启动重复查询）
 // ECH 记录 TTL 只有几分钟且会轮换，缓存别放太久，避免下发给客户端过期配置
-const ECH_CACHE_TTL_MS = 10 * 60 * 1000;
-const ECH_KV_TTL_SECONDS = 1800;
+const ECH_CACHE_TTL_MS = 5 * 60 * 1000;
+const ECH_KV_TTL_SECONDS = 900;
 const echConfigCache = new Map();
 const DOH_FALLBACKS = [
   'https://dns.alidns.com/resolve',
