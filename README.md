@@ -16,6 +16,7 @@
 ## 功能特性
 
 - 支持 `vmess`、`vless`、`trojan` 节点解析
+- 支持 ECH：节点链接里的 `ech=`（Xray 的 `echConfigList`）会保留——raw/v2rayN 订阅原样回写 `ech=`，Clash 转成 `ech-opts`（base64 配置走 `config`，`域名+DoH` 形式走 `query-server-name`）
 - 支持 Base64 订阅文本自动展开
 - 支持 `host[:port][#remark]` 格式的优选地址
 - 支持在优选地址栏直接填 `http(s)` 列表 URL（含 GitHub raw/blob 链接），自动拉取展开并跳过 `#` 注释行、按 `IP:端口` 去重

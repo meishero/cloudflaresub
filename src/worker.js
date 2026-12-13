@@ -674,6 +674,8 @@ function parseUrlLike(link, type) {
     alpn: u.searchParams.get('alpn') || '',
     flow: u.searchParams.get('flow') || '',
     encryption: u.searchParams.get('encryption') || '',
+    // ECH：分享链接的 ech= 对应 Xray tlsSettings.echConfigList，丢了 SNI 就藏不住了
+    ech: u.searchParams.get('ech') || '',
     mode,
     extraRaw,
     xhttpExtra: extraJson,
@@ -784,6 +786,7 @@ function encodeVless(node) {
   if (node.fp) url.searchParams.set('fp', node.fp);
   if (node.flow) url.searchParams.set('flow', node.flow);
   if (node.encryption) url.searchParams.set('encryption', node.encryption);
+  if (node.ech) url.searchParams.set('ech', node.ech);
   // xhttp 专属参数：少写 mode / extra / x_padding_bytes 客户端行为会变
   if (node.network === 'xhttp') {
     if (node.mode) url.searchParams.set('mode', node.mode);
@@ -803,6 +806,7 @@ function encodeTrojan(node) {
   if (node.path) url.searchParams.set('path', node.path);
   if (node.alpn) url.searchParams.set('alpn', node.alpn);
   if (node.fp) url.searchParams.set('fp', node.fp);
+  if (node.ech) url.searchParams.set('ech', node.ech);
   url.hash = node.name;
   return url.toString();
 }
@@ -825,6 +829,40 @@ function yamlServer(server) {
   const raw = String(server || '').trim();
   const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
   return bare.includes(':') ? `"${bare}"` : bare;
+}
+
+// ECH：分享链接里的 ech= 就是 Xray 的 echConfigList，有两种写法
+//   1) 纯 base64 的 ECHConfigList            → mihomo ech-opts.config
+//   2) "<查询域名>+<DNS 服务器地址>"（如 cloudflare-ech.com+https://dns.alidns.com/dns-query）
+//      → mihomo ech-opts.query-server-name（DoH 地址 mihomo 不支持，交给内核自己的 DNS 解析）
+function parseEch(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return null;
+  const plus = value.indexOf('+');
+  const rest = plus > 0 ? value.slice(plus + 1) : '';
+  if (plus > 0 && /:\/\//.test(rest)) {
+    return { serverName: value.slice(0, plus).trim(), resolver: rest.trim(), config: '', raw: value };
+  }
+  return { serverName: '', resolver: '', config: value, raw: value };
+}
+
+function isTlsOn(node) {
+  if (node.type === 'trojan') return node.tls !== false;
+  return Boolean(node.tls);
+}
+
+// 输出 mihomo 的 ech-opts 块（节点没有 ech 或没开 TLS 就返回空数组）
+function echOptsLines(node, indent = '    ') {
+  const ech = parseEch(node.ech);
+  if (!ech || !isTlsOn(node)) return [];
+  const lines = [`${indent}ech-opts:`, `${indent}  enable: true`];
+  if (ech.config) {
+    lines.push(`${indent}  config: "${escapeYaml(ech.config)}"`);
+  }
+  if (ech.serverName) {
+    lines.push(`${indent}  query-server-name: "${escapeYaml(ech.serverName)}"`);
+  }
+  return lines;
 }
 
 function renderClash(nodes) {
@@ -899,6 +937,8 @@ function renderClash(nodes) {
               : `    encryption: "${escapeYaml(node.encryption)}"`,
           );
         }
+
+        lines.push(...echOptsLines(node));
 
         if ((node.network || 'ws') === 'ws') {
           lines.push(
@@ -977,6 +1017,8 @@ function renderClash(nodes) {
             `        Host: "${escapeYaml(node.host || node.sni || '')}"`
           );
         }
+
+        lines.push(...echOptsLines(node));
 
         return lines.join('\n');
       }
