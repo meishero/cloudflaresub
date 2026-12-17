@@ -44,7 +44,7 @@
             <p class="hint">
               重点兼容自建 VMess / VLESS / Trojan 的 WS + TLS 常见写法。
               订阅里的 IP/端口会套用到这里的节点参数上，所以这里必须至少有一个节点。
-              节点里的 <code>ech=</code>（ECH 加密 ClientHello）会一路保留：raw 订阅原样回写，Clash 自动按链接里的 DoH 查出 ECHConfig 并写成 <code>ech-opts.config</code>，不用你再单独配 DNS。
+              节点里的 <code>ech=</code>（ECH 加密 ClientHello）会一路保留：raw 订阅原样回写；Clash 写成 <code>ech-opts</code>（<code>域名+DoH</code> 形式用 <code>query-server-name</code>，由客户端现查最新的 ECH 配置，不会下发过期快照）。
             </p>
           </div>
 
